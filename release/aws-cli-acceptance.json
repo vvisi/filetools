@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "platform": "windows-x86_64",
+  "recordedAt": "2026-08-31T00:00:00Z",
+  "sourceRevision": "",
+  "runtime": {
+    "path": "",
+    "version": "2.36.34",
+    "size": 0,
+    "sha256": ""
+  },
+  "matrix": [
+    { "case": "version-and-profile-discovery", "result": "unverified", "detail": "Requires clean-machine AWS CLI readiness evidence" },
+    { "case": "read-only-bucket-list", "result": "unverified", "detail": "Requires authorized live OBS evidence" },
+    { "case": "space-and-unicode-object-operations", "result": "unverified", "detail": "Requires authorized live OBS evidence" },
+    { "case": "recursive-copy-move-delete", "result": "unverified", "detail": "Requires authorized live OBS evidence" }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "platform": "windows-x86_64",
+  "distribution": "official-user-msi",
+  "version": "2.36.34",
+  "sourceUrl": "https://awscli.amazonaws.com/AWSCLIV2-User-2.36.34.msi",
+  "validatedAt": "2026-08-31T06:23:31Z",
+  "installer": {
+    "fileName": "AWSCLIV2-User.msi",
+    "relativePath": "AWSCLIV2-User.msi",
+    "size": 49418240,
+    "sha256": "7f718790e8d280228ab508c30ff5d9a1abfbedc7776cbc33cd6f6cae1b64d55c"
+  },
+  "publisher": "Amazon Web Services, Inc.",
+  "certificateThumbprint": "81A9EFB93199F2C7441EE14050360EDAB7E8242A",
+  "licenseFiles": [
+    {
+      "fileName": "LICENSE.txt",
+      "relativePath": "LICENSE.txt",
+      "size": 539,
+      "sha256": "9b3a0d5c384b013bfc56f2f265afdbbe5c2fb674b1d6ee54190d235f284a1af0"
+    },
+    {
+      "fileName": "NOTICE.txt",
+      "relativePath": "NOTICE.txt",
+      "size": 486,
+      "sha256": "7e8ae153921ab0c362c9c69aa03a5b7207c150516d185a4be756a58bf4140bd1"
+    }
+  ]
+}

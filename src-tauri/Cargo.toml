@@ -1,0 +1,24 @@
+[package]
+name = "filetools-desktop"
+version = "1.0.2"
+edition = "2021"
+rust-version = "1.90"
+
+[lib]
+name = "filetools_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+serde_json = "1"
+filetools-core = { path = "../crates/filetools-core" }
+filetools-tauri = { path = "../crates/filetools-tauri" }
+tauri = { version = "2.11.5", features = [] }
+tauri-plugin-notification = "2.3.3"
+tauri-plugin-single-instance = "2.4.3"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

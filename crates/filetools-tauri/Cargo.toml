@@ -1,0 +1,45 @@
+[package]
+name = "filetools-tauri"
+version = "1.0.2"
+edition = "2021"
+rust-version = "1.90"
+
+[dependencies]
+base64 = "0.22"
+minisign-verify = "0.2.5"
+semver = "1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+filetools-core = { path = "../filetools-core" }
+parking_lot = "0.12"
+reqwest = { version = "0.13", features = ["blocking"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tauri = "2.11.5"
+tokio = { version = "1", features = ["io-util", "process", "time"] }
+tokio-util = { version = "0.7.19", features = ["rt"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(windows))'.dependencies]
+ring = "0.17.14"
+libc = "0.2"
+rfd = "0.15.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+winsafe = { version = "0.0.19", features = ["shell"] }
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.61.2"
+winreg = "0.55"
+
+[dev-dependencies]
+minisign = "0.9.1"

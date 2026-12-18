@@ -1,0 +1,11 @@
+AWS CLI v2 2.36.34
+
+FileTools redistributes the unmodified official AWS CLI v2 current-user MSI
+for offline installation on Windows x86-64.
+
+Upstream project: https://github.com/aws/aws-cli
+Installer source: https://awscli.amazonaws.com/AWSCLIV2-User-2.36.34.msi
+License source: https://github.com/aws/aws-cli/blob/2.36.34/LICENSE.txt
+
+AWS and the AWS CLI are trademarks or products of Amazon Web Services, Inc.
+FileTools is not affiliated with or endorsed by Amazon Web Services, Inc.

@@ -1,0 +1,66 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FileTools",
+  "mainBinaryName": "FileTools",
+  "version": "1.0.2",
+  "identifier": "com.filetools.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; script-src 'self'"
+    },
+    "windows": [
+      {
+        "label": "main",
+        "title": "FileTools",
+        "width": 1366,
+        "height": 820,
+        "minWidth": 1100,
+        "minHeight": 700,
+        "decorations": false,
+        "center": true,
+        "resizable": true,
+        "visible": true,
+        "devtools": false
+      }
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEYzRkI0MDY1ODhBQjBDRTUKUldUbERLdUlaVUQ3ODRieHFDQmh1NnE1eDR1Z0JxZmZVdnBjSGlpUGt2eEMrTExna3FMVjNSdmQK"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "FileTools",
+    "shortDescription": "跨平台文件与 OBS 对象存储工具",
+    "longDescription": "FileTools 提供本地文件和 OBS 对象存储的安全浏览、分析与任务管理能力。",
+    "copyright": "Copyright © 2026 FileTools contributors.",
+    "icon": ["icons/icon.png"],
+    "resources": {},
+    "externalBin": [],
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "startMenuFolder": "FileTools",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "windows/aws-cli-hooks.nsh"
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "resources": {
+      "../release/aws-cli/windows-x86_64/AWSCLIV2-User.msi": "aws-cli/AWSCLIV2-User.msi",
+      "../release/aws-cli/windows-x86_64/installer-manifest.json": "aws-cli/installer-manifest.json",
+      "../release/aws-cli/windows-x86_64/LICENSE.txt": "aws-cli/LICENSE.txt",
+      "../release/aws-cli/windows-x86_64/NOTICE.txt": "aws-cli/NOTICE.txt"
+    }
+  }
+}
