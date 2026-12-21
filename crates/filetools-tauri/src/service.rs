@@ -5560,6 +5560,10 @@ impl AdapterService {
         }
         if statistics_exceeds_ipc_safe_integer(&task.statistics) {
             task.statistics = self.rebuild_statistics_for_ipc(&task)?;
+        } else if has_inflated_sync_total(&task) {
+            // Older inventory-backed syncs kept the rounded CLI denominator.
+            // Full coverage proves the exact total without rereading files or history.
+            task.statistics.total_bytes = task.statistics.bytes;
         }
         Ok(task)
     }
@@ -6041,14 +6045,12 @@ impl AdapterService {
             .store
             .task(query.task_id)?
             .ok_or_else(|| FileToolsError::NotFound(query.task_id.to_string()))?;
-        let projected_statistics = self.project_task_for_ipc(task)?.statistics;
+        let task = self.project_task_for_ipc(task)?;
         let mut page = self
             .store
             .events_page(query.task_id, query.after, query.limit)?;
         for event in &mut page.items {
-            if statistics_exceeds_ipc_safe_integer(&event.statistics) {
-                event.statistics = projected_statistics.clone();
-            }
+            project_event_statistics_for_ipc(event, &task);
         }
         Ok(page)
     }
@@ -6188,9 +6190,7 @@ impl AdapterService {
         let events = events
             .into_iter()
             .map(|mut event| {
-                if statistics_exceeds_ipc_safe_integer(&event.statistics) {
-                    event.statistics = task.statistics.clone();
-                }
+                project_event_statistics_for_ipc(&mut event, &task);
                 event
             })
             .collect();
@@ -7559,6 +7559,9 @@ impl AdapterService {
         };
         let exact_preflight_file_total = statistics.discovered;
         let exact_preflight_total_bytes = statistics.total_bytes;
+        let has_source_inventory = upload_inventory.is_some()
+            || sync_projection.is_some()
+            || native_sync_projection.is_some();
 
         let exact_obs_destination = match (&request.source, &request.destination) {
             (Some(StorageLocation::Obs { .. }), Some(StorageLocation::Obs { location, .. }))
@@ -7644,7 +7647,7 @@ impl AdapterService {
             Duration::from_secs(5),
         )?;
         let mut retry_file: Option<BufWriter<fs::File>> = None;
-        let mut exact_sync_transferred_bytes = 0_u64;
+        let mut confirmed_bytes = 0_u64;
         let mut stream_item_failure_recorded = false;
         // Reuse only the root identity within this command stream. Every file
         // still goes through resolve_existing (including reparse and volume checks).
@@ -7655,12 +7658,17 @@ impl AdapterService {
             context.cancellation,
             &mut |event| {
                 match event {
-                    CommandStreamEvent::Progress(progress) => {
-                        let progress = if exact_transfer {
-                            filetools_core::CommandProgress { completed_items: None, ..progress }
-                        } else {
-                            progress
-                        };
+                    CommandStreamEvent::Progress(mut progress) => {
+                        if exact_transfer {
+                            progress.completed_items = None;
+                        }
+                        if has_source_inventory {
+                            // AWS rounds both values (e.g. 2.16 TiB to 2.2 TiB).
+                            // Keep the scanned total, including an exact zero.
+                            progress.total_bytes = None;
+                            progress.transferred_bytes = progress.transferred_bytes
+                                .map(|bytes| bytes.min(exact_preflight_total_bytes));
+                        }
                         if apply_obs_live_progress(&mut statistics, request, progress) {
                             statistics.set_duration(started_at.elapsed());
                             (context.on_statistics)(&statistics)?;
@@ -7721,9 +7729,9 @@ impl AdapterService {
                                 return Err(*failure.error);
                             }
                         };
-                        if let Some(inventory) = upload_inventory.as_mut() {
-                            exact_sync_transferred_bytes += inventory.take_upload(&item)?;
-                        }
+                        let upload_bytes = upload_inventory.as_mut()
+                            .map(|inventory| inventory.take_upload(&item))
+                            .transpose()?;
                         if let Some(inventory) = delete_inventory.as_mut() {
                             item.source =
                                 resolve_aws_delete_item_source(inventory, &item.source)?;
@@ -7814,19 +7822,15 @@ impl AdapterService {
                             item_sample.push(item.clone());
                         }
                         if !exact_transfer {
+                            let item_bytes = upload_bytes
+                                .or_else(|| exact_sync_candidate.as_ref().map(|candidate| candidate.bytes))
+                                .or_else(|| native_sync_object.as_ref().map(|(object, _)| object.bytes));
                             pending_records.push(aws_item_record(
                                 request.operation,
                                 &item,
                                 self.clock.now(),
                                 1,
-                                exact_sync_candidate
-                                    .as_ref()
-                                    .map(|candidate| candidate.bytes)
-                                    .or_else(|| {
-                                        native_sync_object
-                                            .as_ref()
-                                            .map(|(object, _)| object.bytes)
-                                    }),
+                                item_bytes,
                                 request.recursive,
                             )?);
                             apply_aws_stream_item_success(
@@ -7834,26 +7838,14 @@ impl AdapterService {
                                 request.operation,
                                 item_count,
                             );
-                        }
-                        if let Some(candidate) = exact_sync_candidate {
-                            exact_sync_transferred_bytes = exact_sync_transferred_bytes
-                                .checked_add(candidate.bytes)
-                                .ok_or_else(|| {
+                            if let Some(bytes) = item_bytes {
+                                confirmed_bytes = confirmed_bytes.checked_add(bytes).ok_or_else(|| {
                                     FileToolsError::ObsServiceError(
-                                        "AWS Sync transferred bytes exceed the supported range"
-                                            .into(),
+                                        "AWS transferred bytes exceed the supported range".into(),
                                     )
                                 })?;
-                        }
-                        if let Some((object, _)) = native_sync_object {
-                            exact_sync_transferred_bytes = exact_sync_transferred_bytes
-                                .checked_add(object.bytes)
-                                .ok_or_else(|| {
-                                    FileToolsError::ObsServiceError(
-                                        "AWS Sync transferred bytes exceed the supported range"
-                                            .into(),
-                                    )
-                                })?;
+                                statistics.bytes = statistics.bytes.max(confirmed_bytes);
+                            }
                         }
                         if pending_records.len() >= TASK_RECORD_BATCH_LIMIT {
                             (context.on_records)(std::mem::take(&mut pending_records))?;
@@ -7897,19 +7889,22 @@ impl AdapterService {
             },
             &mut |_activity| Ok(()),
         );
+        let has_pending_records = !pending_records.is_empty();
+        if has_pending_records {
+            (context.on_records)(std::mem::take(&mut pending_records))?;
+        }
+        // Flush confirmed bytes even if an error already flushed the last
+        // record batch. A failed item only contributes on a successful retry.
+        if has_source_inventory {
+            statistics.bytes = confirmed_bytes;
+        }
+        if has_source_inventory || (execution.is_err() && has_pending_records) {
+            statistics.set_duration(started_at.elapsed());
+            (context.on_statistics)(&statistics)?;
+        }
         let output = match execution {
-            Ok(output) => {
-                if !pending_records.is_empty() {
-                    (context.on_records)(std::mem::take(&mut pending_records))?;
-                }
-                output.redacted(&plan)
-            }
+            Ok(output) => output.redacted(&plan),
             Err(error) => {
-                if !pending_records.is_empty() {
-                    (context.on_records)(std::mem::take(&mut pending_records))?;
-                    statistics.set_duration(started_at.elapsed());
-                    (context.on_statistics)(&statistics)?;
-                }
                 if !stream_item_failure_recorded {
                     persist_aws_request_failure(context, request, &error, self.clock.now())?;
                 }
@@ -7964,7 +7959,7 @@ impl AdapterService {
                                     request.operation,
                                     item_count,
                                 );
-                                exact_sync_transferred_bytes += retry.bytes;
+                                statistics.bytes = statistics.bytes.saturating_add(retry.bytes);
                                 (context.on_records)(vec![aws_item_record(
                                     request.operation,
                                     &retry.item(),
@@ -8124,7 +8119,6 @@ impl AdapterService {
             statistics.processed = item_count + verified_skips;
             statistics.copied = item_count;
             statistics.skipped = verified_skips;
-            statistics.bytes = exact_sync_transferred_bytes;
             statistics.total_bytes = projection.expected_total_bytes;
             statistics.set_duration(started_at.elapsed());
             (context.on_statistics)(&statistics)?;
@@ -8202,7 +8196,6 @@ impl AdapterService {
                 }
             }
             statistics.processed = item_count + statistics.skipped;
-            statistics.bytes = exact_sync_transferred_bytes;
         }
         if let Some(mut projection) = native_sync_projection.take() {
             projection.inventory.finish_removals()?;
@@ -8276,7 +8269,6 @@ impl AdapterService {
             statistics.processed = projection.expected_count;
             statistics.copied = item_count;
             statistics.skipped = remaining;
-            statistics.bytes = exact_sync_transferred_bytes;
             statistics.total_bytes = projection.expected_total_bytes;
             statistics.directories = projection.directory_count;
         }
@@ -9536,18 +9528,15 @@ impl AdapterService {
         drop(hub);
         // A committed terminal transition can precede registration. Replay the latest snapshot event, with its durable sequence.
         let replay = (|| -> Result<()> {
-            let latest = self
+            let task = self
                 .store
                 .task(task.id)?
-                .ok_or_else(|| FileToolsError::NotFound(task.id.to_string()))?
-                .next_event_sequence
-                - 1;
+                .ok_or_else(|| FileToolsError::NotFound(task.id.to_string()))?;
+            let latest = task.next_event_sequence - 1;
             if latest > query.after {
                 if let Some(mut event) = self.store.events_page(task.id, latest - 1, 1)?.items.pop()
                 {
-                    if statistics_exceeds_ipc_safe_integer(&event.statistics) {
-                        event.statistics = self.rebuild_statistics_for_ipc(&task)?;
-                    }
+                    project_event_statistics_for_ipc(&mut event, &self.project_task_for_ipc(task)?);
                     sink.send(event)?;
                 }
             }
@@ -13617,6 +13606,37 @@ fn transfer_record_statistics_key(record: &TaskRecord) -> (String, String) {
     }
 }
 
+fn has_inflated_sync_total(task: &TaskSummary) -> bool {
+    let stats = &task.statistics;
+    task.status == TaskStatus::Succeeded
+        && is_local_to_obs_sync(&task.request)
+        && !task
+            .request
+            .options
+            .contains_key(AWS_SYNC_EXACT_TOTAL_BYTES_OPTION)
+        && task
+            .result
+            .as_ref()
+            .is_some_and(|result| result["provider"] == "aws_cli")
+        && stats.bytes > 0
+        && stats.total_bytes > stats.bytes
+        && stats.discovered > 0
+        && stats.processed == stats.discovered
+        && stats.copied == stats.discovered
+        && stats.skipped == 0
+        && stats.failed == 0
+}
+
+fn project_event_statistics_for_ipc(event: &mut TaskEvent, task: &TaskSummary) {
+    // The final event and task snapshot are committed together. Project the
+    // same completion total on replay and export, preserving earlier progress.
+    if statistics_exceeds_ipc_safe_integer(&event.statistics) {
+        event.statistics.clone_from(&task.statistics);
+    } else if event.kind == "completed" && event.id == task.next_event_sequence - 1 {
+        event.statistics.total_bytes = task.statistics.total_bytes;
+    }
+}
+
 fn statistics_exceeds_ipc_safe_integer(statistics: &filetools_core::Statistics) -> bool {
     [
         statistics.discovered,
@@ -17287,6 +17307,8 @@ mod tests {
         assert_eq!(summary.statistics.copied, 1);
         assert_eq!(summary.statistics.skipped, 0);
         assert_eq!(summary.statistics.retries, 1);
+        assert_eq!(summary.statistics.bytes, 5);
+        assert_eq!(summary.statistics.total_bytes, 8);
         let plans = executor.plans();
         // Original sync plus one retry per policy attempt (max_retries = 1).
         assert_eq!(plans.len(), 2);
@@ -18124,6 +18146,8 @@ mod tests {
         assert_eq!(summary.statistics.copied, 2);
         assert_eq!(summary.statistics.failed, 0);
         assert_eq!(summary.statistics.retries, 2);
+        assert_eq!(summary.statistics.bytes, 8);
+        assert_eq!(summary.statistics.total_bytes, 8);
         let recovered = records
             .items
             .iter()
@@ -18967,13 +18991,18 @@ mod tests {
             StorageLocation::Obs { .. } => unreachable!(),
         };
         let task_id = persist_bound_aws_task(&service, request, &executable, 1, 3);
-        let executor = AwsStreamCommandExecutor::successful(vec![CommandStreamEvent::Item(
-            filetools_core::CommandItem {
+        let executor = AwsStreamCommandExecutor::successful(vec![
+            CommandStreamEvent::Progress(filetools_core::CommandProgress {
+                transferred_bytes: Some(3),
+                total_bytes: Some(3),
+                ..Default::default()
+            }),
+            CommandStreamEvent::Item(filetools_core::CommandItem {
                 action: "upload".into(),
                 source: external_local_path_text(&source.join("one.txt")),
                 destination: Some("s3://bucket/archive/other.txt".into()),
-            },
-        )]);
+            }),
+        ]);
 
         let summary = service
             .execute_task(task_id, &executor, &protector)
@@ -18985,6 +19014,8 @@ mod tests {
 
         assert_eq!(summary.status, TaskStatus::Failed);
         assert_eq!(summary.statistics.failed, 1);
+        assert_eq!(summary.statistics.bytes, 0);
+        assert_eq!(summary.statistics.total_bytes, 3);
         assert_eq!(records.items.len(), 1);
         assert_eq!(records.items[0].data["status"], "failed");
         assert_eq!(
@@ -19543,6 +19574,64 @@ mod tests {
     }
 
     #[test]
+    fn unsampled_sync_counts_each_file_once_after_rounded_progress_and_retry() {
+        let (temporary, service, protector, profile, executable) = managed_aws_sync_service();
+        let mut request = local_to_obs_recursive_request(&temporary, profile, OperationKind::Sync);
+        request.options.insert("max_retries".into(), 1.into());
+        let source = local_location(request.source.as_ref()).unwrap().path();
+        fs::write(source.join("two.bin"), [0; 2_209]).unwrap();
+        let decoder = filetools_core::AwsStreamDecoder::new(
+            "upload",
+            external_local_path_text(source),
+            Some("s3://bucket/archive/".into()),
+        );
+        let failure = format!(
+            "upload failed: {} to s3://bucket/archive/one.txt [Errno 22] Invalid argument",
+            external_local_path_text(&source.join("one.txt"))
+        );
+        let executor = AwsStreamCommandExecutor::successful(vec![
+            decoder.decode_line("Completed 2.2 KiB/~2.2 KiB").unwrap(),
+            CommandStreamEvent::Item(filetools_core::CommandItem {
+                action: "upload".into(),
+                source: external_local_path_text(&source.join("two.bin")),
+                destination: Some("s3://bucket/archive/two.bin".into()),
+            }),
+            decoder.decode_line(&failure).unwrap(),
+        ])
+        .with_stream_output(CommandOutput {
+            exit_code: Some(1),
+            stdout_tail: String::new(),
+            stderr_tail: failure,
+            timed_out: false,
+            cancelled: false,
+        })
+        .with_execute_output("")
+        .with_execute_output(aws_head_object_json(3));
+        let id = persist_bound_aws_task(&service, request, &executable, 0, 0);
+        let mut task = service.store.task(id).unwrap().unwrap();
+        clear_aws_sync_preflight_binding(&mut task.request);
+        service.store.save_task(&task, &BTreeSet::new()).unwrap();
+
+        let summary = service.execute_task(id, &executor, &protector).unwrap();
+        assert_eq!(summary.status, TaskStatus::Succeeded, "{:?}", summary.error);
+        assert_eq!(summary.statistics.copied, 2);
+        assert_eq!(summary.statistics.retries, 1);
+        assert_eq!(summary.statistics.bytes, 2_212);
+        assert_eq!(summary.statistics.total_bytes, 2_212);
+        let events = service.store.events_page(id, 0, 50).unwrap().items;
+        let retry = events
+            .iter()
+            .find(|event| event.kind == "retrying")
+            .unwrap();
+        assert_eq!(retry.statistics.bytes, 2_209);
+        assert_eq!(retry.statistics.total_bytes, 2_212);
+        assert!(events
+            .iter()
+            .all(|event| event.statistics.total_bytes <= 2_212));
+        assert_eq!(events.last().unwrap().statistics, summary.statistics);
+    }
+
+    #[test]
     fn native_aws_local_sync_verifies_skips_for_an_unsampled_directory() {
         let (temporary, service, protector, profile_id, executable) = managed_aws_sync_service();
         let request = local_to_obs_recursive_request(&temporary, profile_id, OperationKind::Sync);
@@ -19562,14 +19651,19 @@ mod tests {
             "IsTruncated": true,
             "NextContinuationToken": "next"
         });
-        let executor = AwsStreamCommandExecutor::successful(Vec::new())
-            .with_execute_output(first.to_string())
-            .with_execute_output(
-                r#"{"Contents":[
+        let executor = AwsStreamCommandExecutor::successful(vec![CommandStreamEvent::Progress(
+            filetools_core::CommandProgress {
+                total_bytes: Some(20),
+                ..Default::default()
+            },
+        )])
+        .with_execute_output(first.to_string())
+        .with_execute_output(
+            r#"{"Contents":[
                 {"Key":"archive/file-09.txt","Size":2,"LastModified":"2026-09-01T00:00:00Z"},
                 {"Key":"archive/one.txt","Size":3,"LastModified":"2026-09-01T00:00:00Z"}
             ],"IsTruncated":false}"#,
-            );
+        );
 
         let summary = service
             .execute_task(task_id, &executor, &protector)
@@ -19579,6 +19673,7 @@ mod tests {
         assert_eq!(summary.statistics.skipped, 9);
         assert_eq!(summary.statistics.failed, 2);
         assert_eq!(summary.statistics.bytes, 0);
+        assert_eq!(summary.statistics.total_bytes, 13);
         let plans = executor.plans();
         assert_eq!(plans.len(), 2);
         assert!(plans[0].args.contains(&"sync".into()));
@@ -19602,7 +19697,7 @@ mod tests {
 
     #[test]
     fn native_aws_copy_and_sync_without_exact_preflight_process_every_stream_batch() {
-        for operation in [OperationKind::Copy, OperationKind::Sync] {
+        for operation in [OperationKind::Sync, OperationKind::Copy] {
             let (temporary, service, protector, profile_id, executable) =
                 managed_aws_sync_service();
             let request = local_to_obs_recursive_request(&temporary, profile_id, operation);
@@ -19617,7 +19712,13 @@ mod tests {
             };
             fs::remove_file(source.join("one.txt")).unwrap();
             let item_count = 1_001_u64;
-            let mut events = Vec::new();
+            let mut events = vec![CommandStreamEvent::Progress(
+                filetools_core::CommandProgress {
+                    transferred_bytes: Some(1_024),
+                    total_bytes: Some(1_024),
+                    ..Default::default()
+                },
+            )];
             for index in 1..=item_count {
                 let path = source.join(format!("{index:05}.txt"));
                 fs::write(&path, b"x").unwrap();
@@ -19635,6 +19736,8 @@ mod tests {
             assert_eq!(summary.statistics.processed, item_count);
             assert_eq!(summary.statistics.copied, item_count);
             assert_eq!(summary.statistics.skipped, 0);
+            assert_eq!(summary.statistics.bytes, item_count);
+            assert_eq!(summary.statistics.total_bytes, item_count);
             let mut after = 0;
             let mut recorded = 0;
             loop {
@@ -19643,10 +19746,9 @@ mod tests {
                     .records_page(task_id, after, 500, Some("transfer_item"))
                     .unwrap();
                 recorded += page.items.len() as u64;
-                assert!(page
-                    .items
-                    .iter()
-                    .all(|record| record.data["status"] == "succeeded"));
+                assert!(page.items.iter().all(
+                    |record| record.data["status"] == "succeeded" && record.data["bytes"] == 1
+                ));
                 let Some(next) = page.next_after else { break };
                 after = next;
             }
@@ -23558,6 +23660,80 @@ mod tests {
                 .map(|event| event["id"].as_i64().unwrap())
                 .collect::<Vec<_>>(),
             [4]
+        );
+    }
+
+    #[test]
+    fn ipc_corrects_rounded_history_only_for_fully_uploaded_syncs() {
+        let (temporary, service, envelope) = authenticated_service();
+        let request =
+            local_to_obs_recursive_request(&temporary, Uuid::new_v4(), OperationKind::Sync);
+        let mut task = TaskSummary::queued(request, Utc::now()).unwrap();
+        task.status = TaskStatus::Succeeded;
+        task.finished_at = Some(Utc::now());
+        task.result = Some(serde_json::json!({"provider": "aws_cli"}));
+        let transferred = 216 * (1_u64 << 40) / 100;
+        let rounded = 22 * (1_u64 << 40) / 10;
+        task.statistics = filetools_core::Statistics {
+            discovered: 150_986,
+            processed: 150_986,
+            copied: 150_986,
+            retries: 39,
+            bytes: transferred,
+            total_bytes: rounded,
+            ..Default::default()
+        };
+        service.store.save_task(&task, &BTreeSet::new()).unwrap();
+        service.emit_status(&mut task, "completed", None).unwrap();
+
+        let listed = service.tasks("main", &envelope, 10).unwrap();
+        assert_eq!(listed[0].statistics.total_bytes, transferred);
+        assert_eq!(listed[0].statistics.retries, 39);
+        let query = PageQuery {
+            task_id: task.id,
+            after: 0,
+            limit: 10,
+        };
+        let events = service.events_page("main", &envelope, &query).unwrap();
+        assert_eq!(events.items[0].statistics.total_bytes, transferred);
+        let json = service
+            .export_page(
+                "main",
+                &envelope,
+                &query,
+                ExportSection::Events,
+                ExportFormat::Json,
+            )
+            .unwrap();
+        let exported: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(exported["task"]["statistics"]["total_bytes"], transferred);
+        assert_eq!(
+            exported["events"][0]["statistics"]["total_bytes"],
+            transferred
+        );
+        let sink = Arc::new(RecordingSink::default());
+        service
+            .subscribe("main", &envelope, query, sink.clone())
+            .unwrap();
+        assert_eq!(sink.events.lock()[0].statistics.total_bytes, transferred);
+        let stored = service.store.task(task.id).unwrap().unwrap();
+        assert_eq!(stored.statistics.total_bytes, rounded);
+        assert_eq!(
+            service.store.events_page(task.id, 0, 10).unwrap().items[0]
+                .statistics
+                .total_bytes,
+            rounded
+        );
+
+        task.statistics.copied -= 1;
+        task.statistics.skipped = 1;
+        assert_eq!(
+            service
+                .project_task_for_ipc(task)
+                .unwrap()
+                .statistics
+                .total_bytes,
+            rounded
         );
     }
 
