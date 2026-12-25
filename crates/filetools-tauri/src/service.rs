@@ -1,4 +1,5 @@
 mod exact_batch;
+mod upload;
 
 use crate::aws_cli_manager::{
     AwsCliManager, AwsCliManagerConfig, AwsCliToolStatus, ResolvedAwsCli,
@@ -134,7 +135,7 @@ const MAX_OBS_REPORT_LINE_BYTES: usize = 256 * 1024;
 const OBS_REPORT_PREFIX_TAIL_BYTES: usize = 64;
 const TASK_RECORD_BATCH_LIMIT: usize = 64;
 const MAX_ACTIVE_TASKS: usize = 64;
-const LOCAL_RECORD_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const RECORD_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 const LOCAL_SUCCESS_DETAIL_LIMIT: usize = 10_000;
 #[cfg(test)]
 const OBS_MANIFEST_SEGMENT_ENTRIES: u64 = 100_000;
@@ -936,7 +937,7 @@ enum AwsInventoryPurpose<'a> {
 
 struct AwsSyncInventory {
     connection: Option<Connection>,
-    pending_removals: usize,
+    pending_changes: usize,
     path: PathBuf,
     directory: PathBuf,
 }
@@ -957,12 +958,14 @@ impl AwsSyncInventory {
                  bytes INTEGER NOT NULL,
                  modified_unix_millis INTEGER NOT NULL,
                  observed_bytes INTEGER,
-                 observed_mtime INTEGER
+                 observed_mtime INTEGER,
+                 scanned INTEGER NOT NULL DEFAULT 1,
+                 reported INTEGER NOT NULL DEFAULT 0
              ) WITHOUT ROWID;",
         )?;
         Ok(Self {
             connection: Some(connection),
-            pending_removals: 0,
+            pending_changes: 0,
             path,
             directory,
         })
@@ -973,12 +976,15 @@ impl AwsSyncInventory {
         destination: &ObsLocation,
         entries: &[LocalCopyWorkItem],
     ) -> Result<()> {
-        self.finish_removals()?;
+        self.finish_changes()?;
         let tx = self.connection.as_mut().unwrap().transaction()?;
         {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO destination_object(object_key, bytes, modified_unix_millis)
-                 VALUES (?1,?2,?3)",
+                 VALUES (?1,?2,?3)
+                 ON CONFLICT(object_key) DO UPDATE SET scanned=1
+                 WHERE scanned=0 AND bytes=excluded.bytes
+                   AND modified_unix_millis=excluded.modified_unix_millis",
             )?;
             for entry in entries {
                 let relative = manifest_relative_path(&entry.relative_path)?;
@@ -987,31 +993,25 @@ impl AwsSyncInventory {
                 } else {
                     format!("{}/{relative}", destination.key())
                 };
-                insert.execute(params![
+                if insert.execute(params![
                     key,
                     u64_to_sqlite(entry.bytes, "source size")?,
                     entry.modified_unix_millis.unwrap_or(0)
-                ])?;
+                ])? == 0
+                {
+                    return Err(FileToolsError::ObsServiceError(format!(
+                        "扫描时发现重复或已变化的源文件：{}",
+                        entry.relative_path.display()
+                    )));
+                }
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    fn take_upload(&mut self, item: &filetools_core::CommandItem) -> Result<u64> {
-        let destination = ObsLocation::parse(item.destination.as_deref().unwrap_or(""))?;
-        self.remove(destination.key())?
-            .map(|object| object.bytes)
-            .ok_or_else(|| {
-                FileToolsError::ObsServiceError(format!(
-                    "重复或未列入源清单的文件：{}",
-                    item.source
-                ))
-            })
-    }
-
     fn insert_page(&mut self, objects: &[filetools_core::AwsObject]) -> Result<(u64, u64)> {
-        self.finish_removals()?;
+        self.finish_changes()?;
         let connection = self
             .connection
             .as_mut()
@@ -1057,7 +1057,7 @@ impl AwsSyncInventory {
     }
 
     fn observe_upload_destinations(&mut self, objects: &[filetools_core::AwsObject]) -> Result<()> {
-        self.finish_removals()?;
+        self.finish_changes()?;
         let connection = self
             .connection
             .as_mut()
@@ -1065,7 +1065,7 @@ impl AwsSyncInventory {
         let transaction = connection.transaction()?;
         {
             let mut lookup = transaction.prepare_cached(
-                "SELECT observed_bytes, observed_mtime FROM destination_object WHERE object_key=?1",
+                "SELECT observed_bytes, observed_mtime FROM destination_object WHERE object_key=?1 AND reported=0",
             )?;
             let mut update = transaction.prepare_cached(
                 "UPDATE destination_object SET observed_bytes=?2, observed_mtime=?3 WHERE object_key=?1",
@@ -1104,8 +1104,8 @@ impl AwsSyncInventory {
             .as_ref()
             .expect("AWS Sync inventory connection is open");
         let (first, last): (Option<String>, Option<String>) = connection.query_row(
-            "SELECT (SELECT object_key FROM destination_object ORDER BY object_key LIMIT 1),
-                    (SELECT object_key FROM destination_object ORDER BY object_key DESC LIMIT 1)",
+            "SELECT (SELECT object_key FROM destination_object WHERE reported=0 ORDER BY object_key LIMIT 1),
+                    (SELECT object_key FROM destination_object WHERE reported=0 ORDER BY object_key DESC LIMIT 1)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -1121,7 +1121,7 @@ impl AwsSyncInventory {
             .expect("AWS Sync inventory connection is open");
         let mut statement = connection.prepare_cached(
             "SELECT object_key, COALESCE(bytes = observed_bytes, 0)
-             FROM destination_object WHERE object_key > ?1 ORDER BY object_key LIMIT ?2",
+             FROM destination_object WHERE reported=0 AND object_key > ?1 ORDER BY object_key LIMIT ?2",
         )?;
         let rows = statement.query_map(params![after, TASK_RECORD_BATCH_LIMIT as i64], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -1129,17 +1129,22 @@ impl AwsSyncInventory {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    fn remove(&mut self, key: &str) -> Result<Option<AwsSyncRemoteObject>> {
+    fn begin_stream_change(&mut self) -> Result<&Connection> {
         let connection = self
             .connection
             .as_mut()
             .expect("AWS Sync inventory connection is open");
         // Only this temporary index is batched. The independent task record
         // journal still persists successes even if the CLI later fails.
-        if self.pending_removals == 0 {
+        if self.pending_changes == 0 {
             connection.execute_batch("BEGIN")?;
         }
-        self.pending_removals += 1;
+        self.pending_changes += 1;
+        Ok(connection)
+    }
+
+    fn remove(&mut self, key: &str) -> Result<Option<AwsSyncRemoteObject>> {
+        let connection = self.begin_stream_change()?;
         let mut remove = connection.prepare_cached(
             "DELETE FROM destination_object WHERE object_key=?1 RETURNING bytes, modified_unix_millis",
         )?;
@@ -1162,19 +1167,19 @@ impl AwsSyncInventory {
             )
             .transpose()?;
         drop(remove);
-        if self.pending_removals >= TASK_RECORD_BATCH_LIMIT {
-            self.finish_removals()?;
+        if self.pending_changes >= TASK_RECORD_BATCH_LIMIT {
+            self.finish_changes()?;
         }
         Ok(result)
     }
 
-    fn finish_removals(&mut self) -> Result<()> {
-        if self.pending_removals != 0 {
+    fn finish_changes(&mut self) -> Result<()> {
+        if self.pending_changes != 0 {
             self.connection
                 .as_ref()
                 .expect("AWS Sync inventory is open")
                 .execute_batch("COMMIT")?;
-            self.pending_removals = 0;
+            self.pending_changes = 0;
         }
         Ok(())
     }
@@ -1942,7 +1947,7 @@ impl LocalRecordBatcher<'_> {
             || self.success_details_remaining == 0
             || self
                 .last_flush
-                .is_none_or(|last_flush| last_flush.elapsed() >= LOCAL_RECORD_FLUSH_INTERVAL)
+                .is_none_or(|last_flush| last_flush.elapsed() >= RECORD_FLUSH_INTERVAL)
         {
             self.flush()?;
         }
@@ -7322,44 +7327,18 @@ impl AdapterService {
                 return Err(error);
             }
         };
-        let mut upload_inventory = None;
-        if (request.operation == filetools_core::OperationKind::Copy
+        let upload_scan = if (request.operation == filetools_core::OperationKind::Copy
             && is_local_to_obs_recursive_upload(request))
             || (is_local_to_obs_sync(request) && sync_projection.is_none())
         {
-            let source = local_location(request.source.as_ref())?;
-            let Some(StorageLocation::Obs {
-                location: destination,
-                ..
-            }) = &request.destination
-            else {
-                unreachable!()
-            };
-            let root = self.store.transfer_data_root(context.task_id)?;
-            let mut inventory = AwsSyncInventory::create(&root)?;
-            let mut scanned = 0;
-            let total = LocalFileService::new(
-                LocalRoot::new(source.root()).map_err(aws_recursive_upload_root_error)?,
-            )
-            .scan_files_in_segments(
-                source.path(),
-                context.cancellation,
-                filetools_core::LocalCopyPipelineLimits {
-                    segment_entries: 1000,
-                },
-                &mut |_, entries| {
-                    self.ensure_runtime_capacity()?;
-                    inventory.insert_local(destination, entries)?;
-                    scanned += entries.len() as u64;
-                    statistics.discovered = statistics.discovered.max(scanned);
-                    statistics.set_duration(started_at.elapsed());
-                    (context.on_statistics)(&statistics)
-                },
-            )?;
-            statistics.discovered = total.discovered;
-            statistics.total_bytes = total.total_bytes;
-            upload_inventory = Some(inventory);
-        }
+            Some(upload::Scan::prepare(self, request)?)
+        } else {
+            None
+        };
+        let mut upload_inventory = upload_scan
+            .as_ref()
+            .map(|_| AwsSyncInventory::create(&self.store.transfer_data_root(context.task_id)?))
+            .transpose()?;
         let sync_ordering_repair = if sync_projection
             .as_ref()
             .is_some_and(|projection| !projection.ordering_sensitive_keys.is_empty())
@@ -7462,11 +7441,12 @@ impl AdapterService {
             None
         };
         let plan_result = if sync_ordering_repair.excluded_relative_paths.is_empty() {
-            local_sync_subtree(request, upload_inventory.as_ref(), sync_projection.as_ref())
-                .and_then(|subtree| match subtree {
+            local_sync_subtree(request, upload_scan.as_ref(), sync_projection.as_ref()).and_then(
+                |subtree| match subtree {
                     Some((source, destination)) => planner.sync_local_to_obs(source, &destination),
                     None => self.plan_aws_request(&planner, request),
-                })
+                },
+            )
         } else {
             match (request.source.as_ref(), request.destination.as_ref()) {
                 (
@@ -7557,8 +7537,6 @@ impl AdapterService {
         } else {
             None
         };
-        let exact_preflight_file_total = statistics.discovered;
-        let exact_preflight_total_bytes = statistics.total_bytes;
         let has_source_inventory = upload_inventory.is_some()
             || sync_projection.is_some()
             || native_sync_projection.is_some();
@@ -7649,14 +7627,33 @@ impl AdapterService {
         let mut retry_file: Option<BufWriter<fs::File>> = None;
         let mut confirmed_bytes = 0_u64;
         let mut stream_item_failure_recorded = false;
+        let mut last_upload_flush: Option<Instant> = None;
         // Reuse only the root identity within this command stream. Every file
         // still goes through resolve_existing (including reparse and volume checks).
         let mut upload_root = None;
 
-        let execution = context.executor.execute_with_stream_observer(
+        let execution = upload::execute(
+            context.executor,
             &plan,
             context.cancellation,
-            &mut |event| {
+            upload_scan,
+            &mut upload_inventory,
+            |event, upload_inventory| {
+                let event = match event {
+                    upload::Event::Stream(event) => event,
+                    upload::Event::Discovered { files, bytes } => {
+                        statistics.discovered = statistics.discovered.max(files);
+                        statistics.total_bytes = statistics.total_bytes.max(bytes);
+                        statistics.set_duration(started_at.elapsed());
+                        return (context.on_statistics)(&statistics);
+                    }
+                    upload::Event::Scanned(total) => {
+                        statistics.discovered = total.discovered;
+                        statistics.total_bytes = total.total_bytes;
+                        statistics.set_duration(started_at.elapsed());
+                        return (context.on_statistics)(&statistics);
+                    }
+                };
                 match event {
                     CommandStreamEvent::Progress(mut progress) => {
                         if exact_transfer {
@@ -7666,8 +7663,15 @@ impl AdapterService {
                             // AWS rounds both values (e.g. 2.16 TiB to 2.2 TiB).
                             // Keep the scanned total, including an exact zero.
                             progress.total_bytes = None;
-                            progress.transferred_bytes = progress.transferred_bytes
-                                .map(|bytes| bytes.min(exact_preflight_total_bytes));
+                            progress.transferred_bytes = progress
+                                .transferred_bytes
+                                .map(|bytes| bytes.min(statistics.total_bytes));
+                            if upload_inventory.is_some() {
+                                // File counts come from the two keyed streams, never
+                                // from the CLI's running queue estimate.
+                                progress.completed_items = None;
+                                progress.total_items = None;
+                            }
                         }
                         if apply_obs_live_progress(&mut statistics, request, progress) {
                             statistics.set_duration(started_at.elapsed());
@@ -7675,22 +7679,23 @@ impl AdapterService {
                         }
                     }
                     CommandStreamEvent::Item(item) => {
-                        let projected = if sync_projection.is_some() { Ok(None) } else { derive_recursive_local_upload_item(request, &item, &mut upload_root) };
-                        let mut item = match projected {
+                        let projected = if sync_projection.is_some() {
+                            Ok(None)
+                        } else {
+                            derive_recursive_local_upload_item(request, &item, &mut upload_root)
+                        };
+                        let (mut item, upload_bytes) = match projected {
                             Ok(Some(projected)) => {
-                                if let Err(error) = validate_rendered_upload_destination(
-                                    &item,
-                                    &projected,
-                                ) {
+                                if let Err(error) =
+                                    validate_rendered_upload_destination(&item, &projected.item)
+                                {
                                     if !pending_records.is_empty() {
-                                        (context.on_records)(std::mem::take(
-                                            &mut pending_records,
-                                        ))?;
+                                        (context.on_records)(std::mem::take(&mut pending_records))?;
                                     }
                                     persist_aws_item_failure(
                                         context,
                                         request.operation,
-                                        &projected,
+                                        &projected.item,
                                         &error,
                                         self.clock.now(),
                                         true,
@@ -7702,15 +7707,17 @@ impl AdapterService {
                                     (context.on_statistics)(&statistics)?;
                                     return Err(error);
                                 }
-                                projected
+                                let inventory = upload_inventory.ok_or_else(|| {
+                                    FileToolsError::Internal("missing upload inventory".into())
+                                })?;
+                                inventory.record_upload(&projected)?;
+                                (projected.item, Some(projected.bytes))
                             }
-                            Ok(None) => item,
+                            Ok(None) => (item, None),
                             Err(failure) => {
                                 if let Some(failure_item) = failure.failure_item {
                                     if !pending_records.is_empty() {
-                                        (context.on_records)(std::mem::take(
-                                            &mut pending_records,
-                                        ))?;
+                                        (context.on_records)(std::mem::take(&mut pending_records))?;
                                     }
                                     persist_aws_item_failure(
                                         context,
@@ -7729,12 +7736,8 @@ impl AdapterService {
                                 return Err(*failure.error);
                             }
                         };
-                        let upload_bytes = upload_inventory.as_mut()
-                            .map(|inventory| inventory.take_upload(&item))
-                            .transpose()?;
                         if let Some(inventory) = delete_inventory.as_mut() {
-                            item.source =
-                                resolve_aws_delete_item_source(inventory, &item.source)?;
+                            item.source = resolve_aws_delete_item_source(inventory, &item.source)?;
                         }
                         if request.recursive
                             && request.operation == filetools_core::OperationKind::Delete
@@ -7743,17 +7746,19 @@ impl AdapterService {
                             statistics.directories = statistics.directories.saturating_add(1);
                             return Ok(());
                         }
-                        let exact_sync_candidate = if let Some(projection) = sync_projection.as_mut()
+                        let exact_sync_candidate = if let Some(projection) =
+                            sync_projection.as_mut()
                         {
-                            let Some(candidate) = projection
-                                .remove_candidate_for_rendered_source(&item.source)?
+                            let Some(candidate) =
+                                projection.remove_candidate_for_rendered_source(&item.source)?
                             else {
                                 return Err(FileToolsError::ObsServiceError(format!(
                                     "AWS Sync upload item is outside the exact candidate set: {}: the AWS CLI may render characters outside the Windows ANSI code page as '?'",
                                     item.source
                                 )));
                             };
-                            let expected_destination = aws_sync_destination_uri(&candidate.destination);
+                            let expected_destination =
+                                aws_sync_destination_uri(&candidate.destination);
                             if !aws_rendered_text_matches(
                                 item.destination.as_deref().unwrap_or(""),
                                 &expected_destination,
@@ -7798,10 +7803,8 @@ impl AdapterService {
                                     item.source
                                 )));
                             }
-                            let object = projection
-                                .inventory
-                                .remove(object_key)?
-                                .ok_or_else(|| {
+                            let object =
+                                projection.inventory.remove(object_key)?.ok_or_else(|| {
                                     FileToolsError::ObsServiceError(format!(
                                         "AWS Sync emitted a duplicate or unlisted source item: {}",
                                         item.source
@@ -7823,8 +7826,14 @@ impl AdapterService {
                         }
                         if !exact_transfer {
                             let item_bytes = upload_bytes
-                                .or_else(|| exact_sync_candidate.as_ref().map(|candidate| candidate.bytes))
-                                .or_else(|| native_sync_object.as_ref().map(|(object, _)| object.bytes));
+                                .or_else(|| {
+                                    exact_sync_candidate
+                                        .as_ref()
+                                        .map(|candidate| candidate.bytes)
+                                })
+                                .or_else(|| {
+                                    native_sync_object.as_ref().map(|(object, _)| object.bytes)
+                                });
                             pending_records.push(aws_item_record(
                                 request.operation,
                                 &item,
@@ -7839,25 +7848,56 @@ impl AdapterService {
                                 item_count,
                             );
                             if let Some(bytes) = item_bytes {
-                                confirmed_bytes = confirmed_bytes.checked_add(bytes).ok_or_else(|| {
-                                    FileToolsError::ObsServiceError(
-                                        "AWS transferred bytes exceed the supported range".into(),
-                                    )
-                                })?;
+                                confirmed_bytes =
+                                    confirmed_bytes.checked_add(bytes).ok_or_else(|| {
+                                        FileToolsError::ObsServiceError(
+                                            "AWS transferred bytes exceed the supported range"
+                                                .into(),
+                                        )
+                                    })?;
                                 statistics.bytes = statistics.bytes.max(confirmed_bytes);
+                                if upload_bytes.is_some() {
+                                    statistics.total_bytes =
+                                        statistics.total_bytes.max(confirmed_bytes);
+                                }
                             }
                         }
-                        if pending_records.len() >= TASK_RECORD_BATCH_LIMIT {
+                        if upload_bytes.is_some()
+                            && (pending_records.len() >= TASK_RECORD_BATCH_LIMIT
+                                || last_upload_flush
+                                    .is_none_or(|last| last.elapsed() >= RECORD_FLUSH_INTERVAL))
+                        {
+                            // Publish a live count even if the first result arrives
+                            // before a full scan or record batch is available.
+                            statistics.set_duration(started_at.elapsed());
+                            (context.on_statistics)(&statistics)?;
+                            (context.on_records)(std::mem::take(&mut pending_records))?;
+                            last_upload_flush = Some(Instant::now());
+                        } else if pending_records.len() >= TASK_RECORD_BATCH_LIMIT {
                             (context.on_records)(std::mem::take(&mut pending_records))?;
                             statistics.set_duration(started_at.elapsed());
                             (context.on_statistics)(&statistics)?;
                         }
                     }
                     CommandStreamEvent::Diagnostic(diagnostic) => {
-                        if diagnostic.file_failure && diagnostic.message.starts_with("upload failed: ") && (sync_projection.is_some() || upload_inventory.is_some()) {
-                            let retry = resolve_upload_failure(request, sync_projection.as_mut(), upload_inventory.as_mut(), &diagnostic)?;
+                        if upload::is_file_failure(&diagnostic)
+                            && (sync_projection.is_some() || upload_inventory.is_some())
+                        {
+                            let retry = resolve_upload_failure(
+                                request,
+                                sync_projection.as_mut(),
+                                upload_inventory,
+                                &diagnostic,
+                            )?;
                             let cause = filetools_core::aws_diagnostic_error(&diagnostic);
-                            pending_records.push(aws_failure_record(request.operation, &retry.item(), &cause, self.clock.now(), true, 1)?);
+                            pending_records.push(aws_failure_record(
+                                request.operation,
+                                &retry.item(),
+                                &cause,
+                                self.clock.now(),
+                                true,
+                                1,
+                            )?);
                             statistics.failed += 1;
                             if pending_records.len() >= TASK_RECORD_BATCH_LIMIT {
                                 (context.on_records)(std::mem::take(&mut pending_records))?;
@@ -7867,15 +7907,19 @@ impl AdapterService {
                             if max_retries > 0 {
                                 let writer = match &mut retry_file {
                                     Some(writer) => writer,
-                                    None => retry_file.insert(BufWriter::new(tempfile::tempfile_in(
-                                        self.store.transfer_data_root(context.task_id)?.path(),
-                                    )?)),
+                                    None => {
+                                        retry_file.insert(BufWriter::new(tempfile::tempfile_in(
+                                            self.store.transfer_data_root(context.task_id)?.path(),
+                                        )?))
+                                    }
                                 };
                                 serde_json::to_writer(&mut *writer, &retry)?;
                                 writer.write_all(b"\n")?;
                             }
                         } else {
-                            systemic_error.get_or_insert_with(|| filetools_core::aws_diagnostic_error(&diagnostic));
+                            systemic_error.get_or_insert_with(|| {
+                                filetools_core::aws_diagnostic_error(&diagnostic)
+                            });
                         }
                         first_diagnostic.get_or_insert(diagnostic);
                     }
@@ -7887,7 +7931,6 @@ impl AdapterService {
                 }
                 Ok(())
             },
-            &mut |_activity| Ok(()),
         );
         let has_pending_records = !pending_records.is_empty();
         if has_pending_records {
@@ -8125,7 +8168,6 @@ impl AdapterService {
         }
 
         if let Some(mut inventory) = upload_inventory {
-            inventory.finish_removals()?;
             if let Some(matching_key_prefix) = inventory.pending_upload_prefix()? {
                 if request.operation != filetools_core::OperationKind::Sync {
                     return Err(FileToolsError::ObsServiceError(
@@ -8198,7 +8240,7 @@ impl AdapterService {
             statistics.processed = item_count + statistics.skipped;
         }
         if let Some(mut projection) = native_sync_projection.take() {
-            projection.inventory.finish_removals()?;
+            projection.inventory.finish_changes()?;
             let action = match &projection.destination {
                 StorageLocation::Obs { .. } => "copy",
                 StorageLocation::Local { .. } => "download",
@@ -8271,20 +8313,6 @@ impl AdapterService {
             statistics.skipped = remaining;
             statistics.total_bytes = projection.expected_total_bytes;
             statistics.directories = projection.directory_count;
-        }
-
-        let exact_recursive_copy_bytes = request.recursive
-            && request.operation == filetools_core::OperationKind::Copy
-            && matches!(request.source, Some(StorageLocation::Local { .. }))
-            && matches!(request.destination, Some(StorageLocation::Obs { .. }))
-            && exact_preflight_file_total > 0
-            && item_count == exact_preflight_file_total;
-        if exact_recursive_copy_bytes {
-            // Rounded AWS progress (for example `3.7 MiB`) is provisional.
-            // Complete item coverage makes the exact preflight byte total the
-            // authoritative terminal value for a bounded recursive upload.
-            statistics.bytes = exact_preflight_total_bytes;
-            statistics.total_bytes = exact_preflight_total_bytes;
         }
 
         if item_count == 0
@@ -12260,8 +12288,7 @@ fn derive_recursive_local_upload_item(
     request: &TaskRequest,
     item: &filetools_core::CommandItem,
     upload_root: &mut Option<LocalRoot>,
-) -> std::result::Result<Option<filetools_core::CommandItem>, RecursiveLocalUploadProjectionFailure>
-{
+) -> std::result::Result<Option<upload::ProjectedUpload>, RecursiveLocalUploadProjectionFailure> {
     let (
         Some(StorageLocation::Local {
             location: selected_source,
@@ -12317,17 +12344,19 @@ fn derive_recursive_local_upload_item(
             });
         }
     };
-    if !selected_source.contains(&source)
-        || !fs::symlink_metadata(source.path())
-            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-    {
-        return Err(RecursiveLocalUploadProjectionFailure {
+    let metadata = fs::symlink_metadata(source.path())
+        .ok()
+        .filter(|metadata| {
+            selected_source.contains(&source)
+                && metadata.is_file()
+                && !metadata.file_type().is_symlink()
+        })
+        .ok_or_else(|| RecursiveLocalUploadProjectionFailure {
             error: Box::new(FileToolsError::ObsServiceError(
                 "AWS CLI emitted a recursive upload item that is not a selected source file".into(),
             )),
             failure_item: None,
-        });
-    }
+        })?;
     let source_text = source.path().display().to_string();
     let failure_item = filetools_core::CommandItem {
         action: item.action.clone(),
@@ -12376,10 +12405,14 @@ fn derive_recursive_local_upload_item(
         });
     }
 
-    Ok(Some(filetools_core::CommandItem {
-        action: item.action.clone(),
-        source: source_text,
-        destination: Some(destination.normalized()),
+    Ok(Some(upload::ProjectedUpload {
+        item: filetools_core::CommandItem {
+            action: item.action.clone(),
+            source: source_text,
+            destination: Some(destination.normalized()),
+        },
+        bytes: metadata.len(),
+        modified_unix_millis: metadata_modified_unix_millis(&metadata),
     }))
 }
 
@@ -13759,7 +13792,7 @@ impl AwsUploadRetry {
 fn resolve_upload_failure(
     request: &TaskRequest,
     sync_projection: Option<&mut AwsSyncProjection>,
-    mut inventory: Option<&mut AwsSyncInventory>,
+    inventory: Option<&mut AwsSyncInventory>,
     diagnostic: &filetools_core::CommandDiagnostic,
 ) -> Result<AwsUploadRetry> {
     let selected_source = match request.source.as_ref() {
@@ -13830,12 +13863,10 @@ fn resolve_upload_failure(
                 "AWS per-file retry projection is unavailable for this request".into(),
             ));
         };
-        let destination_text = projected.destination.clone().unwrap_or_default();
-        let destination = filetools_core::ObsLocation::parse(&destination_text)?;
-        let bytes = inventory
-            .as_mut()
+        let destination = ObsLocation::parse(projected.item.destination.as_deref().unwrap_or(""))?;
+        inventory
             .ok_or_else(|| FileToolsError::Internal("missing upload inventory".into()))?
-            .take_upload(&projected)?;
+            .record_upload(&projected)?;
         let relative = (request.operation == filetools_core::OperationKind::Sync).then(|| {
             destination
                 .key()
@@ -13844,7 +13875,7 @@ fn resolve_upload_failure(
                 .trim_start_matches('/')
                 .to_string()
         });
-        (projected, destination, bytes, relative)
+        (projected.item, destination, projected.bytes, relative)
     };
     Ok(AwsUploadRetry {
         source: item.source,
@@ -14033,12 +14064,12 @@ fn aws_object_key_is_within_prefix(prefix: &ObsLocation, key: &str) -> bool {
 }
 
 /// Avoid listing unrelated destination siblings during the native comparison.
-/// The complete execution inventory, never the preflight sample, determines
-/// the deepest directory shared by *all* files. Advancing both roots by the
-/// same literal suffix preserves every object key and the original review.
+/// Only descend through proven single-child directories or a complete exact
+/// projection. Advancing both roots by the same literal suffix preserves
+/// every object key. The preflight sample alone cannot establish a subtree.
 fn local_sync_subtree(
     request: &TaskRequest,
-    inventory: Option<&AwsSyncInventory>,
+    scan: Option<&upload::Scan<'_>>,
     projection: Option<&AwsSyncProjection>,
 ) -> Result<Option<(PathBuf, ObsLocation)>> {
     if !is_local_to_obs_sync(request) {
@@ -14051,8 +14082,8 @@ fn local_sync_subtree(
     else {
         return Ok(None);
     };
-    let common = if let Some(inventory) = inventory {
-        inventory.pending_upload_prefix()?
+    let common = if let Some(scan) = scan {
+        scan.sole_subtree_prefix()?
     } else if let Some(projection) = projection {
         // Ordering repairs use filters relative to the original source.
         if !projection.ordering_sensitive_keys.is_empty() {
@@ -15619,6 +15650,8 @@ pub fn completion_notification(task: &TaskSummary) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    mod streaming_upload;
+
     use super::*;
     use filetools_core::{
         obsutil_output_summary, CommandOutput, ErrorCode, InMemoryCommandExecutor,
@@ -18558,7 +18591,8 @@ mod tests {
         };
         let projected = derive_recursive_local_upload_item(&task.request, &item, &mut None)
             .expect("reconcile accepts the emitted upload item")
-            .expect("copy-to-prefix projection applies");
+            .expect("copy-to-prefix projection applies")
+            .item;
         assert_eq!(
             projected.source,
             canonical_source.join("one.txt").display().to_string()
@@ -25278,7 +25312,7 @@ mod tests {
         );
         assert_eq!(batches.lock()[0].len(), 1);
         batcher.push(record(2)).unwrap();
-        batcher.last_flush = Some(Instant::now() - LOCAL_RECORD_FLUSH_INTERVAL);
+        batcher.last_flush = Some(Instant::now() - RECORD_FLUSH_INTERVAL);
         batcher.push(record(3)).unwrap();
         assert_eq!(batches.lock().iter().map(Vec::len).sum::<usize>(), 3);
         batcher.push(record(4)).unwrap();

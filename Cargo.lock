@@ -1270,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "filetools-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "filetools-desktop"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "filetools-core",
  "filetools-tauri",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "filetools-tauri"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
