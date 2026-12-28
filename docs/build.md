@@ -17,6 +17,14 @@ pnpm tauri:dev
 
 发布使用干净的工作树，版本由 `package.json`、Rust 清单、锁文件和 Tauri 配置共同确定。运行 `pnpm check:release-version` 检查一致性。Windows 构建时请使用不含个人信息的 Cargo 缓存目录，避免原生依赖记录个人路径。
 
+## 在 GitHub Actions 构建
+
+推送到 `main`、`ci/` 下的分支或推送 `v` 开头的版本标签，会触发 [Build FileTools](https://github.com/vvisi/filetools/actions/workflows/build.yml)。版本标签必须与源码中的版本一致，例如 `v1.0.4`。
+
+重建旧版本时，在工作流页面选择 **Run workflow**，分支保留 `main`，在 `tag` 填写已有标签。留空时构建所选分支的当前提交。每个平台独立执行测试和打包。登录 GitHub 后，可在运行详情的 **Artifacts** 下载通过校验的平台产物，保留 7 天。
+
+工作流仅生成测试用安装包、便携包和校验文件。Windows 构建没有本机更新签名，macOS 构建使用临时签名，未公证。正式更新仍由发布机器签名并分发，工作流不会修改 Releases。
+
 ## 签名与分发
 
 Windows 发布机器使用当前用户的 DPAPI 保护签名私钥。构建脚本发现匹配的本机签名密钥时，会生成安装包签名和 `latest.json`。使用 `node scripts/verify-update.mjs <Windows发布目录>` 独立验证安装文件与签名版本。客户端只包含验证公钥。请保管好原签名密钥，更换密钥会影响已安装客户端的更新。
