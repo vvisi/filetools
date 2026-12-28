@@ -313,6 +313,68 @@ fn sqlite_cleanup_terminal_batch_manifests_removes_partial_task_projection() {
 }
 
 #[test]
+fn command_timeout_defaults_to_seven_days_and_rejects_out_of_range_values() {
+    let temporary = tempdir().unwrap();
+    let database = temporary.path().join("timeout.db");
+    let store = SqliteStore::open(&database).unwrap();
+    let mut settings = store.settings().unwrap();
+    assert_eq!(settings.command_timeout().as_secs(), 604_800);
+    store.save_settings(&settings).unwrap();
+    for invalid in [0, 604_801] {
+        settings.command_timeout_seconds = invalid;
+        assert_eq!(
+            store.save_settings(&settings).unwrap_err().code(),
+            ErrorCode::FtBadRequest
+        );
+    }
+    drop(store);
+    assert_eq!(
+        SqliteStore::open(&database)
+            .unwrap()
+            .settings()
+            .unwrap()
+            .command_timeout_seconds,
+        604_800
+    );
+}
+
+#[test]
+fn command_timeout_upgrades_only_the_old_default_and_only_once() {
+    for (old, expected) in [(3600, 604_800), (7200, 7200)] {
+        let temporary = tempdir().unwrap();
+        let database = temporary.path().join("upgrade.db");
+        let mut settings = AppSettings {
+            command_timeout_seconds: old,
+            max_retries: 2,
+            active_obs_profile_id: Some(Uuid::new_v4()),
+            ..AppSettings::default()
+        };
+        SqliteStore::open(&database)
+            .unwrap()
+            .save_settings(&settings)
+            .unwrap();
+        // Simulate a database written before the timeout default changed.
+        Connection::open(&database)
+            .unwrap()
+            .execute(
+                "DELETE FROM core_metadata WHERE key='settings/seven_day_timeout'",
+                [],
+            )
+            .unwrap();
+        let store = SqliteStore::open(&database).unwrap();
+        settings.command_timeout_seconds = expected;
+        assert_eq!(store.settings().unwrap(), settings);
+        settings.command_timeout_seconds = 3600;
+        store.save_settings(&settings).unwrap();
+        drop(store);
+        assert_eq!(
+            SqliteStore::open(&database).unwrap().settings().unwrap(),
+            settings
+        );
+    }
+}
+
+#[test]
 fn sqlite_reads_legacy_settings_and_clears_a_deleted_active_profile() {
     let temporary = tempdir().unwrap();
     let database = temporary.path().join("legacy-settings.db");

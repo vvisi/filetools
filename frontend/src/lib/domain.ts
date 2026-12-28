@@ -508,6 +508,8 @@ export const taskRecordSchema = z.object({
   data: z.unknown(),
 });
 
+export const MAX_COMMAND_TIMEOUT_SECONDS = 7 * 24 * 60 * 60;
+
 export const appSettingsSchema = z.object({
   aws_cli_source: z.enum(["managed_installer", "custom", "automatic"]).optional(),
   aws_cli_path: z.string().nullable().optional(),
@@ -518,7 +520,7 @@ export const appSettingsSchema = z.object({
   successful_task_retention_days: z.number().int().min(1).max(3650),
   failed_task_retention_days: z.number().int().min(1).max(3650),
   log_retention_days: z.number().int().min(1).max(3650),
-  command_timeout_seconds: z.number().int().min(1).max(86400),
+  command_timeout_seconds: z.number().int().min(1).max(MAX_COMMAND_TIMEOUT_SECONDS),
   max_retries: z.number().int().min(0).max(5),
 }).superRefine((settings, context) => {
   const source = settings.aws_cli_source ?? (settings.obsutil_source === "managed" ? "managed_installer" : settings.obsutil_source);

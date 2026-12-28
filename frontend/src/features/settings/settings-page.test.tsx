@@ -129,6 +129,20 @@ describe("SettingsPage", () => {
     expect(within(environmentRow).queryByRole("button", { name: "删除" })).not.toBeInTheDocument();
   });
 
+  it("accepts seven days for the command timeout and rejects longer intervals", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    const timeout = await screen.findByLabelText("命令超时（秒）");
+    expect(timeout).toHaveAttribute("max", "604800");
+    await user.clear(timeout);
+    await user.type(timeout, "604801");
+    expect(timeout).toBeInvalid();
+    await user.clear(timeout);
+    await user.type(timeout, "604800");
+    await user.click(screen.getByRole("button", { name: "保存设置" }));
+    await waitFor(() => expect(clientMock.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ command_timeout_seconds: 604800 })));
+  });
+
   it("renders AWS CLI paths without the Windows verbatim prefix", async () => {
     renderSettings();
 

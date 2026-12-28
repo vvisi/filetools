@@ -1968,6 +1968,25 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     if version < 3 {
         migrate_to_schema_v3(connection)?;
     }
+
+    // Older clients persisted the one-hour default when saving unrelated settings.
+    // Mark fresh databases too, so selecting one hour later survives a restart.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let first_open = transaction.execute(
+        "INSERT OR IGNORE INTO core_metadata(key, value) VALUES('settings/seven_day_timeout', '1')",
+        [],
+    )? == 1;
+    if first_open {
+        let seconds = u64_to_i64(AppSettings::MAX_COMMAND_TIMEOUT_SECONDS, "command timeout")?;
+        transaction.execute(
+            "UPDATE core_settings
+             SET value=json_set(value, '$.command_timeout_seconds', ?1), updated_at=?2
+             WHERE key='application' AND json_valid(value)
+               AND json_extract(value, '$.command_timeout_seconds')=3600",
+            params![seconds, Utc::now().to_rfc3339()],
+        )?;
+    }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -2359,10 +2378,11 @@ fn validate_settings(settings: &AppSettings) -> Result<()> {
             )));
         }
     }
-    if !(1..=86_400).contains(&settings.command_timeout_seconds) {
-        return Err(FileToolsError::BadRequest(
-            "command_timeout_seconds must be between 1 and 86400".into(),
-        ));
+    if !(1..=AppSettings::MAX_COMMAND_TIMEOUT_SECONDS).contains(&settings.command_timeout_seconds) {
+        return Err(FileToolsError::BadRequest(format!(
+            "command_timeout_seconds must be between 1 and {}",
+            AppSettings::MAX_COMMAND_TIMEOUT_SECONDS
+        )));
     }
     if settings.max_retries > 5 {
         return Err(FileToolsError::BadRequest(

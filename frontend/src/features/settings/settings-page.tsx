@@ -14,7 +14,7 @@ import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field
 import { Input, Select } from "@/components/ui/input";
 import { ErrorState, LoadingState } from "@/components/ui/status-state";
 import { useToast } from "@/components/ui/toast-context";
-import { appSettingsSchema, type AppSettings, type AwsCliToolStatus, type ManagedCredentials, type ObsProfile } from "@/lib/domain";
+import { appSettingsSchema, MAX_COMMAND_TIMEOUT_SECONDS, type AppSettings, type AwsCliToolStatus, type ManagedCredentials, type ObsProfile } from "@/lib/domain";
 import { displayWindowsPath } from "@/lib/formatters";
 import { normalizeClientError } from "@/lib/errors";
 import { normalizeObsBucketName } from "@/lib/obs";
@@ -581,7 +581,12 @@ export function SettingsPage() {
         <CardHeader><CardTitle>传输设置</CardTitle></CardHeader>
         <CardContent>
           <FieldGroup className="grid-cols-2">
-            <Field><FieldLabel htmlFor="timeout">命令超时（秒）</FieldLabel><Input id="timeout" type="number" min={1} max={86400} className="min-w-28" {...form.register("command_timeout_seconds", { valueAsNumber: true })} />{form.formState.errors.command_timeout_seconds ? <FieldError>{form.formState.errors.command_timeout_seconds.message}</FieldError> : null}</Field>
+            <Field>
+              <FieldLabel htmlFor="timeout">命令超时（秒）</FieldLabel>
+              <Input id="timeout" type="number" min={1} max={MAX_COMMAND_TIMEOUT_SECONDS} className="min-w-28" aria-describedby="timeout-description" {...form.register("command_timeout_seconds", { valueAsNumber: true })} />
+              <p id="timeout-description" className="text-xs text-[var(--ft-muted)]">默认 7 天（{MAX_COMMAND_TIMEOUT_SECONDS} 秒）。同步时，每次收到新进度都会重新计时。</p>
+              {form.formState.errors.command_timeout_seconds ? <FieldError>{form.formState.errors.command_timeout_seconds.message}</FieldError> : null}
+            </Field>
             <Field><FieldLabel htmlFor="retries">OBS 资源操作自动重试次数</FieldLabel><Input id="retries" type="number" min={0} max={5} className="min-w-28" aria-describedby="retries-description" {...form.register("max_retries", { valueAsNumber: true })} /><p id="retries-description" className="text-xs text-[var(--ft-muted)]">0 表示关闭自动重试；1-5 表示首次执行后的额外尝试次数，适用于 OBS 复制、移动、删除、下载和同步。</p>{form.formState.errors.max_retries ? <FieldError>{form.formState.errors.max_retries.message}</FieldError> : null}</Field>
           </FieldGroup>
         </CardContent>

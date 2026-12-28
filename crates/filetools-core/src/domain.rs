@@ -455,7 +455,7 @@ impl Default for AppSettings {
             successful_task_retention_days: 30,
             failed_task_retention_days: 90,
             log_retention_days: 7,
-            command_timeout_seconds: 3600,
+            command_timeout_seconds: Self::MAX_COMMAND_TIMEOUT_SECONDS,
             max_retries: 5,
         }
     }
@@ -472,6 +472,8 @@ pub enum AwsCliSourceMode {
 }
 
 impl AppSettings {
+    pub const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
+
     pub fn command_timeout(&self) -> Duration {
         Duration::from_secs(self.command_timeout_seconds)
     }

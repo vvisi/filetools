@@ -17605,6 +17605,7 @@ mod tests {
         let plans = executor.plans();
         assert_eq!(plans.len(), 2);
         assert!(plans[0].args.contains(&"sync".into()));
+        assert_eq!(plans[0].timeout_ms, 604_800_000);
         assert!(!plans[0].args.contains(&"--checksum-algorithm".into()));
         assert_eq!(
             plans[0]
